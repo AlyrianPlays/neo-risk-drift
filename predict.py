@@ -18,6 +18,7 @@ Needs fetch_sbdb.py to have run on the database.
 """
 
 import argparse
+import math
 from datetime import date, datetime, timedelta
 
 import analyze
@@ -36,6 +37,26 @@ REWRITTEN = (date(2020, 10, 15), date(2021, 9, 1))
 # test objects are the newest and smallest (T-5.6), the population a model would
 # actually face, so the split checks that it carries over in time.
 TEST_FROM = date(2022, 1, 1)
+
+
+def discovery_year(row):
+    """Discovery date as a fractional year, e.g. 2026.75."""
+    return row["discovered"].year + (row["discovered"].timetuple().tm_yday - 1) / 365.25
+
+
+# T-6.4. (name, feature function) per model, each fitted by logistic regression.
+# Size alone, then size plus discovery date to see whether a time trend helps
+# out of time or only fits the past.
+MODELS = (
+    ("logistic, H", (("H", lambda row: row["h"]),)),
+    ("logistic, H + discovery date", (("H", lambda row: row["h"]), ("discovery date", discovery_year))),
+)
+NEWTON_STEPS = 50
+# A tiny penalty on the non-intercept weights (ridge). If a feature splits the
+# classes perfectly, as can happen in a small sample, the unpenalized weights
+# grow without limit and the solve divides by ~0. On real data it changes nothing visible.
+RIDGE = 1e-3
+CALIBRATION_BINS = 10  # predicted probability in tenths
 
 
 def labeled_objects(conn, horizon=HORIZON_DAYS):
@@ -141,6 +162,112 @@ def report_baselines(train, test):
     return lines
 
 
+def solve(matrix, vector):
+    """x with matrix . x = vector, by Gaussian elimination with partial pivoting."""
+    n = len(vector)
+    a = [list(matrix[i]) + [vector[i]] for i in range(n)]
+    for col in range(n):
+        pivot = max(range(col, n), key=lambda r: abs(a[r][col]))
+        a[col], a[pivot] = a[pivot], a[col]
+        for r in range(col + 1, n):
+            factor = a[r][col] / a[col][col]
+            a[r] = [x - factor * y for x, y in zip(a[r], a[col])]
+    x = [0.0] * n
+    for r in range(n - 1, -1, -1):
+        x[r] = (a[r][n] - sum(a[r][c] * x[c] for c in range(r + 1, n))) / a[r][r]
+    return x
+
+
+def sigmoid(z):
+    return 1 / (1 + math.exp(-z)) if z >= 0 else math.exp(z) / (1 + math.exp(z))
+
+
+def fit_logistic(rows, features):
+    """A predict(row) -> probability function, fitted by logistic regression.
+
+    Features are standardized with the training mean and spread, so Newton's
+    method is well behaved whatever their units. Each step solves for the
+    change in weights that the slope and curvature of the log-likelihood
+    point to; a few steps reach the optimum. Also returns the weights per unit
+    of each feature (the effect of one magnitude of H, or one year).
+    """
+    scales = []
+    for _, f in features:
+        values = [f(row) for row in rows]
+        mean = sum(values) / len(values)
+        spread = math.sqrt(sum((v - mean) ** 2 for v in values) / len(values)) or 1.0
+        scales.append((mean, spread))
+
+    def inputs(row):
+        return [1.0] + [(f(row) - mean) / spread for (_, f), (mean, spread) in zip(features, scales)]
+
+    x = [inputs(row) for row in rows]
+    y = [row["label"] for row in rows]
+    w = [0.0] * len(x[0])
+    for _ in range(NEWTON_STEPS):
+        p = [sigmoid(sum(wi * xi for wi, xi in zip(w, xs))) for xs in x]
+        gradient = [sum((yi - pi) * xs[j] for xs, yi, pi in zip(x, y, p)) - (RIDGE * w[j] if j else 0)
+                    for j in range(len(w))]
+        curvature = [[sum(pi * (1 - pi) * xs[j] * xs[k] for xs, pi in zip(x, p)) + (RIDGE if j == k and j else 0)
+                      for k in range(len(w))] for j in range(len(w))]
+        step = solve(curvature, gradient)
+        w = [wi + si for wi, si in zip(w, step)]
+        if max(abs(s) for s in step) < 1e-9:
+            break
+
+    def predict(row):
+        return sigmoid(sum(wi * xi for wi, xi in zip(w, inputs(row))))
+    per_unit = {name: w[i + 1] / spread for i, ((name, _), (_, spread)) in enumerate(zip(features, scales))}
+    return predict, per_unit
+
+
+def calibration(probabilities, rows, bins=CALIBRATION_BINS):
+    """[(bin low, bin high, objects, mean predicted, share observed)] for the non-empty bins."""
+    groups = {}
+    for p, row in zip(probabilities, rows):
+        groups.setdefault(min(int(p * bins), bins - 1), []).append((p, row["label"]))
+    return [(i / bins, (i + 1) / bins, len(g), sum(p for p, _ in g) / len(g), sum(l for _, l in g) / len(g))
+            for i, g in sorted(groups.items())]
+
+
+def report_calibration(name, probabilities, rows):
+    lines = [f"Calibration on the test set, {name}:",
+             f"  {'predicted':<11}{'objects':>8}{'mean predicted':>16}{'observed':>10}"]
+    for low, high, n, predicted, observed in calibration(probabilities, rows):
+        lines.append(f"  {f'{low:.0%}-{high:.0%}':<11}{n:>8}{predicted:>16.0%}{observed:>10.0%}")
+    return lines
+
+
+def report_models(train, test):
+    """T-6.4: logistic models against the training base rate and the size baseline."""
+    base = rate(train)
+    reference = brier([base] * len(test), test)
+    baseline = predict_size_baseline(fit_size_baseline(train), test, base)
+    lines = [
+        "Logistic regression, fitted on the training set and scored on the test set:",
+        "",
+        f"  {'prediction':<36}{'Brier':>7}{'skill':>8}",
+        f"  {'removal rate by size (baseline)':<36}{brier(baseline, test):>7.3f}"
+        f"{1 - brier(baseline, test) / reference:>8.2f}",
+    ]
+    best = None
+    for name, features in MODELS:
+        predict, per_unit = fit_logistic(train, features)
+        probabilities = [predict(row) for row in test]
+        score = brier(probabilities, test)
+        lines.append(f"  {name:<36}{score:>7.3f}{1 - score / reference:>8.2f}")
+        effects = ", ".join(f"each {'magnitude of ' if feature == 'H' else 'year of '}{feature} "
+                            f"x{math.exp(weight):.2f}" for feature, weight in per_unit.items())
+        lines.append(f"    odds of removal in time: {effects}")
+        if best is None or score < best[1]:
+            best = (name, score, probabilities)
+    lines += ["  (a multiplier below 1 lowers the odds: fainter H means a smaller object)", ""]
+    lines += report_calibration(best[0], best[2], test) + [""]
+    lines += report_calibration("size baseline", baseline, test)
+    lines += ["  A well-calibrated prediction has observed close to mean predicted in every row."]
+    return lines
+
+
 def report_split(train, test, held):
     """T-6.2: the two sets side by side."""
     lines = [
@@ -193,7 +320,7 @@ def main():
     train, test, held = time_split(rows)
     lines = report_data_set(rows, skipped) + [""] + report_split(train, test, held)
     if train and test:
-        lines += [""] + report_baselines(train, test)
+        lines += [""] + report_baselines(train, test) + [""] + report_models(train, test)
     print("\n".join(lines))
 
 

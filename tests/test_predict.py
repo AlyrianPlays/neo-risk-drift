@@ -114,5 +114,38 @@ class BaselineTest(unittest.TestCase):
         self.assertIn("  removal rate by size (baseline)       0.000    1.00", lines)
 
 
+class ModelTest(unittest.TestCase):
+
+    def test_solve(self):
+        # A zero in the first pivot position needs a row swap
+        matrix, vector = [[0.0, 2.0, 1.0], [1.0, 1.0, 0.0], [3.0, 0.0, 1.0]], [5.0, 3.0, 6.0]
+        x = predict.solve(matrix, vector)
+        for got, want in zip(x, [1.4, 1.6, 1.8]):
+            self.assertAlmostEqual(got, want)
+        for r, v in zip(matrix, vector):
+            self.assertAlmostEqual(sum(a * b for a, b in zip(r, x)), v)
+
+    def test_recovers_a_known_logistic_relation(self):
+        # 2000 objects per H, removed in exact proportion to sigmoid(12 - 0.5 H)
+        rows = []
+        for h in (20.0, 22.0, 24.0, 26.0, 28.0):
+            removed = round(2000 * predict.sigmoid(12 - 0.5 * h))
+            rows += [row(None, 1, h)] * removed + [row(None, 0, h)] * (2000 - removed)
+        model, per_unit = predict.fit_logistic(rows, (("H", lambda r: r["h"]),))
+        self.assertAlmostEqual(per_unit["H"], -0.5, places=2)
+        self.assertAlmostEqual(model(row(None, 0, 24.0)), 0.5, places=2)
+
+    def test_perfect_separation_stays_finite(self):
+        rows = [row(None, 1, 20.0), row(None, 1, 21.0), row(None, 0, 27.0), row(None, 0, 28.0)]
+        model, _ = predict.fit_logistic(rows, (("H", lambda r: r["h"]),))
+        self.assertGreater(model(row(None, 0, 20.0)), 0.9)
+        self.assertLess(model(row(None, 0, 28.0)), 0.1)
+
+    def test_calibration_bins(self):
+        rows = [row(None, 1), row(None, 0), row(None, 1), row(None, 1)]
+        self.assertEqual(predict.calibration([0.05, 0.15, 0.95, 1.0], rows),
+                         [(0.0, 0.1, 1, 0.05, 1.0), (0.1, 0.2, 1, 0.15, 0.0), (0.9, 1.0, 2, 0.975, 1.0)])
+
+
 if __name__ == "__main__":
     unittest.main()

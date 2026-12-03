@@ -171,6 +171,12 @@ reference is the training base rate. The baseline is the training removal rate f
 the object's size band, since the observation arc an object had when it was listed
 isn't known for past objects.
 
+The models are logistic regressions on size, and on size plus discovery date, fitted
+with Newton's method in plain Python. Each is compared with the baseline, and the best
+gets a calibration table: for predictions grouped by tenths, how often the objects
+were actually removed. Impact probability and observation arc at listing will join
+as features once enough objects in our own snapshots have 90 days of follow-up.
+
 Tests use saved responses and a throwaway database, never the real one:
 
 ```
@@ -268,6 +274,7 @@ Things the first days of snapshots showed, and how the pipeline handles them:
       collapses after discovery, how often it rises before it falls, what sets quick
       removals apart from long-term residents, whether object size explains the trend)
 - [ ] Prediction: estimate whether an object will be removed from the risk list
+      (`predict.py`; first model on size, trained on JPL's history since 2002)
 
 ## License
 
