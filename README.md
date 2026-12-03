@@ -108,6 +108,7 @@ plain-text report:
 ```
 python analyze.py                  # every analysis
 python analyze.py collapse         # how quickly impact risk collapses after discovery
+python analyze.py rise             # how often impact risk rises before it falls
 python analyze.py --db other.db    # a different database file
 ```
 
@@ -117,6 +118,11 @@ listed counted up to today (a Kaplan-Meier survival curve, so objects whose stor
 isn't over yet still count). Discovery dates come from the half-month in the
 designation, so each figure is a range. The second follows the objects that entered
 Sentry since our first snapshot and how their impact probability moved.
+
+`rise` follows every object's impact probability through our snapshots (JPL keeps no
+history of it) and asks, for each collapse (a fall to a tenth of its highest value so
+far, or removal), whether the probability had risen first, as 2024 YR4's did in early
+2025. It relies only on our own history, so it gets more meaningful as that grows.
 
 Tests use saved responses and a throwaway database, never the real one:
 
@@ -210,8 +216,8 @@ Things the first days of snapshots showed, and how the pipeline handles them:
       drops cross-checked against the removed list
 - [x] Removed-objects history (back to 2002) as outcome labels
 - [x] Per-object Sentry details: observation arc, observation counts, impact-analysis date
-- [ ] Analysis: how risk estimates evolve (`analyze.py`; first question done: how
-      quickly risk collapses after discovery)
+- [ ] Analysis: how risk estimates evolve (`analyze.py`; done so far: how quickly risk
+      collapses after discovery, how often it rises before it falls)
 - [ ] Prediction: estimate whether an object will be removed from the risk list
 
 ## License

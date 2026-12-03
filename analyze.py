@@ -6,10 +6,11 @@ report. The database is opened read-only (SQLite mode=ro), so running an
 analysis can never change the history it reads.
 
   - collapse   how quickly impact-risk estimates collapse after discovery (T-5.1)
+  - rise       how often risk rises before it falls (T-5.2)
 
 Usage:
   python analyze.py                  # every analysis, on neo_risk.db
-  python analyze.py collapse         # just one
+  python analyze.py collapse rise    # just these
   python analyze.py --db other.db    # a different database file
 The analyses read the views detect_changes.py creates, so the database must
 have been through snapshot.py or detect_changes.py at least once.
@@ -40,6 +41,14 @@ MILESTONES = ((7, "7 days"), (30, "30 days"), (90, "90 days"), (365, "1 year"), 
 PERIODS = ((2002, 2006), (2007, 2011), (2012, 2016), (2017, 2021), (2022, 2026))
 
 IP_CHANGES = ("fell 10x or more", "fell", "unchanged", "rose", "rose 10x or more")
+
+# T-5.2. A collapse is ip falling to a tenth of its highest value so far, or
+# removal (the same 10x as "fell 10x or more" above). Most refits move ip by
+# less than 2x (88 of the first 134), so a rise counts from 2x; the report also
+# shows any rise and 10x for comparison.
+COLLAPSE_FACTOR = 10
+RISE_FACTORS = ((1, "by any amount"), (2, "2x or more"), (10, "10x or more"))
+RISE_FACTOR = 2
 
 
 def half_month(designation):
@@ -331,6 +340,109 @@ def report_entries(conn):
     return lines
 
 
+def ip_paths(conn):
+    """{des: [(time, ip)]}: ip at each usable run, repeats skipped, then (removed_at, 0.0) if removed.
+
+    Repeats are skipped so each step is a refit. An object counts as removed if
+    it is missing from the latest run and a removal of it still stands.
+    """
+    latest = latest_sentry_run(conn)
+    if not latest:
+        return {}
+    listed = {row[0] for row in conn.execute(
+        "SELECT des FROM sentry_snapshot WHERE run_id = ?", (latest[0],))}
+    paths = {}
+    for des, ip, fetched_at in conn.execute(
+            "SELECT s.des, s.ip, r.fetched_at FROM sentry_snapshot s "
+            "JOIN detected_runs d ON d.run_id = s.run_id JOIN runs r ON r.run_id = s.run_id "
+            "WHERE d.status != 'skipped' AND s.ip IS NOT NULL ORDER BY s.des, s.run_id"):
+        path = paths.setdefault(des, [])
+        if not path or path[-1][1] != ip:
+            path.append((parse_utc(fetched_at), ip))
+    for des, removed_at in conn.execute(
+            "SELECT des, MAX(removed_at) FROM sentry_removal_outcomes WHERE still_removed GROUP BY des"):
+        if des in paths and des not in listed:
+            paths[des].append((parse_utc(removed_at), 0.0))
+    return paths
+
+
+def collapse_index(values):
+    """Index of the first ip at or below 1/COLLAPSE_FACTOR of the highest before it, else None."""
+    peak = values[0]
+    for i, value in enumerate(values[1:], 1):
+        if value <= peak / COLLAPSE_FACTOR:
+            return i
+        peak = max(peak, value)
+    return None
+
+
+def rise_before(values, end):
+    """Highest ip before index end, as a multiple of the first."""
+    return max(values[:end]) / values[0]
+
+
+def rose(rise, factor):
+    """At least factor times the first ip; a factor of 1 means any rise at all."""
+    return rise > 1 if factor == 1 else rise >= factor
+
+
+def report_rise_before_fall(conn):
+    """T-5.2: how often does impact risk rise before it falls?"""
+    paths = ip_paths(conn)
+    runs = conn.execute(
+        "SELECT COUNT(*), MIN(r.fetched_at) FROM runs r JOIN detected_runs d ON d.run_id = r.run_id "
+        "WHERE r.source = 'sentry_summary' AND d.status != 'skipped'").fetchone()
+    moved = {des: path for des, path in paths.items() if len(path) > 1 and path[0][1] > 0}
+    collapsed, rose_only = [], []
+    for des, path in sorted(moved.items()):
+        values = [ip for _, ip in path]
+        end = collapse_index(values)
+        if end is not None:
+            collapsed.append((des, path, end, rise_before(values, end)))
+        elif rose(rise_before(values, len(values)), RISE_FACTOR):
+            rose_only.append(des)
+    removed = sum(1 for path in moved.values() if path[-1][1] == 0)
+    lines = [
+        "T-5.2 How often does impact risk rise before it falls?",
+        "",
+        f"Our snapshots only ({runs[0]} usable Sentry runs since {(runs[1] or '')[:10]}): JPL keeps no",
+        "history of ip, and removed objects' details are gone, so nothing before our first",
+        "run can be used. Path = ip at each run, repeats skipped; removal counts as ip 0.",
+        f"Collapse = ip at or below 1/{COLLAPSE_FACTOR} of its highest value so far, or removal.",
+        "",
+        f"{len(paths)} objects seen; {len(moved)} had their ip change or were removed ({removed} removed).",
+        f"{len(collapsed)} collapsed. Before collapsing, ip had risen above its first value:",
+    ]
+    for factor, label in RISE_FACTORS:
+        count = sum(1 for c in collapsed if rose(c[3], factor))
+        lines.append(f"  {label:<14} {count:>4} of {len(collapsed)}")
+    risers = [c for c in collapsed if rose(c[3], RISE_FACTOR)]
+    lines += [
+        f"Rose {RISE_FACTOR}x or more without collapsing (yet): {len(rose_only)}.",
+        "",
+    ]
+    if risers:
+        lines.append(f"Rose {RISE_FACTOR}x or more, then collapsed:")
+        lines.append(f"  {'object':<12}{'first ip':>10}{'peak':>10}{'rise':>7}  {'then':<17}"
+                     f"{'to peak':>8}{'to fall':>8}")
+        for des, path, end, rise in risers:
+            values = [ip for _, ip in path]
+            peak_at = values.index(max(values[:end]))
+            then = "removed" if path[end][1] == 0 else f"fell to {path[end][1]:.1e}"
+            lines.append(
+                f"  {des:<12}{values[0]:>10.1e}{values[peak_at]:>10.1e}{rise:>6.1f}x  {then:<17}"
+                f"{days_between(path[0][0], path[peak_at][0]):>7.0f}d"
+                f"{days_between(path[peak_at][0], path[end][0]):>7.0f}d")
+        lines.append("")
+    lines += [
+        "Caveats: a rise and fall between two runs is invisible, and so is anything inside",
+        "a gap in the runs. Objects already listed at our first run are followed from there,",
+        "not from discovery. 2024 YR4, the example in the plan, left Sentry on 2026-03-05,",
+        "before our first run.",
+    ]
+    return [line.rstrip() for line in lines]
+
+
 def report_collapse(conn):
     """T-5.1: how quickly do impact-risk estimates collapse after discovery?"""
     lines = (["T-5.1 How quickly does impact risk collapse after discovery?", ""]
@@ -341,6 +453,7 @@ def report_collapse(conn):
 # analysis name -> report function (conn -> list of lines)
 ANALYSES = {
     "collapse": report_collapse,
+    "rise": report_rise_before_fall,
 }
 
 

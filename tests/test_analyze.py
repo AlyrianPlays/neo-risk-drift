@@ -21,6 +21,23 @@ import detect_changes  # noqa: E402
 import snapshot  # noqa: E402
 
 
+def build_history(path, staying, runs, removed):
+    """A database of Sentry runs [(fetched_at, [(des, fullname, ip)])], each also holding staying, plus removals."""
+    conn = sqlite3.connect(path)
+    conn.executescript(snapshot.SCHEMA)
+    with conn:
+        for fetched_at, extra in runs:
+            rows = staying + extra
+            run_id = conn.execute(
+                "INSERT INTO runs (source, fetched_at, record_count, raw_json) "
+                "VALUES ('sentry_summary', ?, ?, '{}')", (fetched_at, len(rows))).lastrowid
+            conn.executemany("INSERT INTO sentry_snapshot (run_id, des, fullname, ip) VALUES (?, ?, ?, ?)",
+                             [(run_id,) + row for row in rows])
+        conn.executemany("INSERT INTO sentry_removed VALUES (?, ?, 1)", removed)
+    detect_changes.detect_changes(conn, lambda message: None)
+    conn.close()
+
+
 class KaplanMeierTest(unittest.TestCase):
 
     def test_hand_computed_curve(self):
@@ -121,19 +138,7 @@ class CollapseTest(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp()
         cls.db = os.path.join(cls.tmp, "history.db")
-        conn = sqlite3.connect(cls.db)
-        conn.executescript(snapshot.SCHEMA)
-        with conn:
-            for fetched_at, extra in cls.RUNS:
-                rows = cls.STAYING + extra
-                run_id = conn.execute(
-                    "INSERT INTO runs (source, fetched_at, record_count, raw_json) "
-                    "VALUES ('sentry_summary', ?, ?, '{}')", (fetched_at, len(rows))).lastrowid
-                conn.executemany("INSERT INTO sentry_snapshot (run_id, des, fullname, ip) VALUES (?, ?, ?, ?)",
-                                 [(run_id,) + row for row in rows])
-            conn.executemany("INSERT INTO sentry_removed VALUES (?, ?, 1)", cls.REMOVED)
-        detect_changes.detect_changes(conn, lambda message: None)
-        conn.close()
+        build_history(cls.db, cls.STAYING, cls.RUNS, cls.REMOVED)
 
     @classmethod
     def tearDownClass(cls):
@@ -183,6 +188,78 @@ class CollapseTest(unittest.TestCase):
         bad = subprocess.run([sys.executable, os.path.join(PROJECT, "analyze.py"), "--db", self.db, "nope"],
                              capture_output=True, text=True)
         self.assertEqual(bad.returncode, 2)
+
+
+class CollapsePointTest(unittest.TestCase):
+
+    def test_collapse_is_a_tenth_of_the_highest_so_far(self):
+        self.assertEqual(analyze.collapse_index([1, 0.5, 0.2, 0.09]), 3)
+        self.assertEqual(analyze.collapse_index([1, 3, 0.3]), 2)
+        self.assertIsNone(analyze.collapse_index([1, 2, 1.5]))
+        self.assertEqual(analyze.collapse_index([1e-06, 0.0]), 1)
+
+    def test_rise_thresholds(self):
+        self.assertFalse(analyze.rose(1.0, 1))
+        self.assertTrue(analyze.rose(1.01, 1))
+        self.assertFalse(analyze.rose(1.99, 2))
+        self.assertTrue(analyze.rose(2.0, 2))
+
+
+class RiseBeforeFallTest(unittest.TestCase):
+    """T-5.2 on a hand-built history, one object per case.
+
+    2026 TA rises 3x and is removed. 2026 TB falls 100x. 2026 TC rises 1.5x,
+    then falls 30x. 2026 TD rises 4x and stays. 2026 TF is removed after one
+    sighting. 2010 AB never changes.
+    """
+
+    STAYING = [("2010 AB", "(2010 AB)", 1e-06)]
+    RUNS = [
+        ("2026-10-13T00:00:00+00:00", [("2026 TA", "(2026 TA)", 1e-07), ("2026 TB", "(2026 TB)", 1e-05),
+                                       ("2026 TC", "(2026 TC)", 1e-06), ("2026 TD", "(2026 TD)", 1e-08),
+                                       ("2026 TF", "(2026 TF)", 1e-06)]),
+        ("2026-10-14T00:00:00+00:00", [("2026 TA", "(2026 TA)", 3e-07), ("2026 TB", "(2026 TB)", 1e-05),
+                                       ("2026 TC", "(2026 TC)", 1.5e-06), ("2026 TD", "(2026 TD)", 2e-08)]),
+        ("2026-10-15T00:00:00+00:00", [("2026 TA", "(2026 TA)", 3e-07), ("2026 TB", "(2026 TB)", 1e-07),
+                                       ("2026 TC", "(2026 TC)", 5e-08), ("2026 TD", "(2026 TD)", 4e-08)]),
+        ("2026-10-16T00:00:00+00:00", [("2026 TB", "(2026 TB)", 1e-07),
+                                       ("2026 TC", "(2026 TC)", 5e-08), ("2026 TD", "(2026 TD)", 4e-08)]),
+    ]
+    REMOVED = [("2026 TA", "2026-10-15 18:00:00"), ("2026 TF", "2026-10-13 20:00:00")]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        cls.db = os.path.join(cls.tmp, "history.db")
+        build_history(cls.db, cls.STAYING, cls.RUNS, cls.REMOVED)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def setUp(self):
+        self.conn = analyze.connect_read_only(self.db)
+
+    def tearDown(self):
+        self.conn.close()
+
+    def test_paths_skip_repeats_and_end_at_removal(self):
+        paths = analyze.ip_paths(self.conn)
+        self.assertEqual([ip for _, ip in paths["2026 TA"]], [1e-07, 3e-07, 0.0])
+        self.assertEqual(paths["2026 TA"][-1][0], analyze.parse_utc("2026-10-15 18:00:00"))
+        self.assertEqual([ip for _, ip in paths["2026 TF"]], [1e-06, 0.0])
+        self.assertEqual([ip for _, ip in paths["2010 AB"]], [1e-06])
+
+    def test_report(self):
+        lines = analyze.report_rise_before_fall(self.conn)
+        self.assertIn("6 objects seen; 5 had their ip change or were removed (2 removed).", lines)
+        self.assertIn("4 collapsed. Before collapsing, ip had risen above its first value:", lines)
+        self.assertIn("  by any amount     2 of 4", lines)
+        self.assertIn("  2x or more        1 of 4", lines)
+        self.assertIn("  10x or more       0 of 4", lines)
+        self.assertIn("Rose 2x or more without collapsing (yet): 1.", lines)
+        # first sighting 10-13 -> peak 10-14: 1 day; peak -> removal 10-15 18:00: 1.75 days
+        self.assertIn("  2026 TA        1.0e-07   3.0e-07   3.0x  removed                1d      2d", lines)
 
 
 if __name__ == "__main__":
