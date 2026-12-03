@@ -18,6 +18,7 @@ sys.path.insert(0, PROJECT)
 
 import analyze  # noqa: E402  (needs the project folder on sys.path first)
 import detect_changes  # noqa: E402
+import fetch_sbdb  # noqa: E402
 import snapshot  # noqa: E402
 
 
@@ -188,6 +189,56 @@ class CollapseTest(unittest.TestCase):
         bad = subprocess.run([sys.executable, os.path.join(PROJECT, "analyze.py"), "--db", self.db, "nope"],
                              capture_output=True, text=True)
         self.assertEqual(bad.returncode, 2)
+
+
+class SizesTest(unittest.TestCase):
+    """T-5.6 on CollapseTest's history plus SBDB sizes for four of its seven objects."""
+
+    SBDB = {
+        "signature": {"version": "1.0"},
+        "fields": list(fetch_sbdb.FIELDS),
+        "count": 4,
+        "data": [
+            ["2005 AA", "(2005 AA)", "20.0", "30", 40, "2005-01-02", "2005-03-01"],
+            ["700001", "700001 Someone (2015 CD)", "25.0", "900", 80, "2015-02-01", "2017-08-01"],
+            ["2026 TB1", "(2026 TB1)", "27.0", "3", 12, "2026-10-12", "2026-10-15"],
+            ["2010 AB", "(2010 AB)", "29.0", "4", 10, "2010-01-02", "2010-01-06"],
+        ],
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        cls.db = os.path.join(cls.tmp, "history.db")
+        build_history(cls.db, CollapseTest.STAYING, CollapseTest.RUNS, CollapseTest.REMOVED)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_says_when_sbdb_is_missing_then_matches_by_designation(self):
+        conn = analyze.connect_read_only(self.db)
+        try:
+            self.assertIsNone(analyze.sbdb_h(conn))
+            self.assertIn("No SBDB data in this database yet: run fetch_sbdb.py first.",
+                          analyze.report_sizes(conn))
+        finally:
+            conn.close()
+        conn = sqlite3.connect(self.db)
+        with conn:
+            conn.executescript(fetch_sbdb.SCHEMA)
+            run_id = snapshot.record_run(conn, fetch_sbdb.SOURCE, self.SBDB, "2026-12-03T00:00:00+00:00")
+            fetch_sbdb.store_sbdb(conn, run_id, self.SBDB)
+        conn.close()
+        conn = analyze.connect_read_only(self.db)
+        try:
+            self.assertEqual(analyze.sbdb_h(conn), {"2005 AA": 20.0, "2015 CD": 25.0, "2026 TB1": 27.0, "2010 AB": 29.0})
+            lines = analyze.report_sizes(conn)
+        finally:
+            conn.close()
+        self.assertIn("4 of 7 Sentry objects found since 2002 have an H in SBDB's NEO", lines)
+        self.assertIn("  2002-2006          1      20.0     20.0       -", lines)
+        self.assertIn("  H < 24            - (1)         - (0)         - (0)         - (0)         - (0)", lines)
 
 
 class CollapsePointTest(unittest.TestCase):

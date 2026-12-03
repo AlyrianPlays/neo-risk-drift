@@ -26,6 +26,7 @@ All from JPL's free [SSD/CNEOS API](https://ssd-api.jpl.nasa.gov/), no key neede
 | [Sentry](https://cneos.jpl.nasa.gov/sentry/) summary | Objects with a nonzero chance of hitting Earth in roughly the next century |
 | Sentry removed | Objects later ruled out, with removal date (history back to 2002) |
 | [Scout](https://cneos.jpl.nasa.gov/scout/) summary | Newly detected, unconfirmed objects |
+| [SBDB](https://ssd-api.jpl.nasa.gov/doc/sbdb_query.html) query, near-Earth asteroids | Size (absolute magnitude H) and observation arc of every near-Earth asteroid, including those Sentry has removed. Fetched on demand with `fetch_sbdb.py`, not daily |
 
 ## How it works
 
@@ -110,6 +111,7 @@ python analyze.py                  # every analysis
 python analyze.py collapse         # how quickly impact risk collapses after discovery
 python analyze.py rise             # how often impact risk rises before it falls
 python analyze.py residents        # what sets quick removals apart from long-term residents
+python analyze.py sizes            # did quick removal become rarer because objects got smaller?
 python analyze.py --db other.db    # a different database file
 ```
 
@@ -133,6 +135,17 @@ resident (0.5 means no difference), and the features that don't simply grow with
 are ranked by it. Quick removals can only be those removed during our snapshots,
 because JPL serves no details for removed objects. A second table shows the
 residents by discovery period.
+
+`sizes` needs JPL's Small-Body Database copied in first, which takes one ~4 MB request:
+
+```
+python fetch_sbdb.py               # stores every near-Earth asteroid's H in sbdb_objects
+```
+
+It then splits every Sentry object since 2002 by size and discovery period and shows
+the share removed within a year in each cell. That tells apart two explanations for
+quick removal becoming rarer: Sentry listing smaller objects, or objects of a given
+size being resolved more slowly.
 
 Tests use saved responses and a throwaway database, never the real one:
 
@@ -161,11 +174,12 @@ For a manual run with visible output, use `.venv\Scripts\python.exe snapshot.py`
 
 | Table | Contents |
 |---|---|
-| `runs` | One row per feed per pull: source, timestamp, API version, record count, raw JSON. Also one row per stored Sentry details response (source `sentry_details`, no record count, timestamp of the pull it belongs to), so filter on `source` when looking for pulls |
+| `runs` | One row per feed per pull: source, timestamp, API version, record count, raw JSON. Also one row per stored Sentry details response (source `sentry_details`, no record count, timestamp of the pull it belongs to) and per `fetch_sbdb.py` run (source `sbdb_neo`), so filter on `source` when looking for pulls |
 | `sentry_snapshot` | Impact probability, Palermo and Torino ratings, size, velocity per object per run |
 | `scout_snapshot` | Observation count, arc length, NEO/PHA likelihood scores per object per run |
 | `sentry_removed` | Every removal seen, with the run where it was first observed |
 | `sentry_details` | Per-object Sentry details, fetched when an object is new, refit, or not fetched yet: analysis method, impact-analysis date (`cdate`, US Pacific time; it also changes when JPL reprocesses its whole catalog, so it isn't a refit date), observation arc in days, optical/radar/satellite observation counts, mass, impact energy and velocity. When JPL has no details (object removed or not found), its answer is stored in `error` so the object isn't asked for again until it changes. Each response is also kept verbatim in `runs` |
+| `sbdb_objects` | One row per near-Earth asteroid per `fetch_sbdb.py` run: designation, full name, absolute magnitude H, today's observation arc and count, first and last observation. The response is also kept verbatim in `runs` (source `sbdb_neo`) |
 | `sentry_events` | What changed for each Sentry object since the previous run: `added`, `updated` (one row per changed field, with old and new value), `rescored` (only the Palermo values moved), `dropped`, `reappeared` (with field rows against how the object looked when last seen), `renamed` (the object was numbered, so its designation changed) |
 | `scout_events` | The same for Scout objects, comparing only rating, NEO/PHA scores, MOID and H (observation counts change on every re-observation and stay in `scout_snapshot`) |
 | `detected_runs` | Each Sentry/Scout run already compared, the run it was compared with, its status (`baseline`, `compared`, or `skipped` when rows were missing) and how many events it produced (makes re-runs safe) |
@@ -228,7 +242,7 @@ Things the first days of snapshots showed, and how the pipeline handles them:
 - [x] Per-object Sentry details: observation arc, observation counts, impact-analysis date
 - [ ] Analysis: how risk estimates evolve (`analyze.py`; done so far: how quickly risk
       collapses after discovery, how often it rises before it falls, what sets quick
-      removals apart from long-term residents)
+      removals apart from long-term residents, whether object size explains the trend)
 - [ ] Prediction: estimate whether an object will be removed from the risk list
 
 ## License

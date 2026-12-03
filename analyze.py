@@ -8,6 +8,8 @@ analysis can never change the history it reads.
   - collapse   how quickly impact-risk estimates collapse after discovery (T-5.1)
   - rise       how often risk rises before it falls (T-5.2)
   - residents  what distinguishes quick removals from long-term residents (T-5.3)
+  - sizes      did quick removal become rarer because Sentry lists smaller objects? (T-5.6,
+               needs fetch_sbdb.py to have run)
 
 Usage:
   python analyze.py                  # every analysis, on neo_risk.db
@@ -82,6 +84,10 @@ FEATURES = (
     ("days since last observation *", "obs_age", "{:.0f}", True),
 )
 SHORT_ARC_DAYS = 7  # "seen for under a week" in the residents-by-period table
+
+# T-5.6. Size bins by absolute magnitude H; 2 magnitudes is about 2.5x in diameter.
+H_BINS = ((None, 24.0, "H < 24"), (24.0, 26.0, "H 24-26"), (26.0, 28.0, "H 26-28"), (28.0, None, "H 28+"))
+MIN_CELL = 20  # with fewer objects, a share is mostly noise, so the cell shows "-"
 
 
 def half_month(designation):
@@ -627,6 +633,71 @@ def residents_by_period(residents):
     return lines
 
 
+def sbdb_h(conn):
+    """{provisional designation: H} from the newest fetch_sbdb.py run, or None if it hasn't run."""
+    run_id = conn.execute("SELECT MAX(run_id) FROM runs WHERE source = 'sbdb_neo'").fetchone()[0]
+    if run_id is None:
+        return None
+    sizes = {}
+    for pdes, full_name, h in conn.execute(
+            "SELECT pdes, full_name, h FROM sbdb_objects WHERE run_id = ?", (run_id,)):
+        key = designation_of(pdes, full_name)
+        if key and h is not None:
+            sizes[key] = h
+    return sizes
+
+
+def in_bin(h, low, high):
+    return (low is None or h >= low) and (high is None or h < high)
+
+
+def report_sizes(conn):
+    """T-5.6: did quick removal become rarer because Sentry now lists smaller objects?"""
+    lines = ["T-5.6 Did quick removal become rarer because Sentry now lists smaller objects?", ""]
+    sizes = sbdb_h(conn)
+    if sizes is None:
+        return lines + ["No SBDB data in this database yet: run fetch_sbdb.py first."]
+    population = discovery_population(conn)
+    h_of = {key: sizes[key] for key in population if key in sizes}
+    lines += [
+        f"{len(h_of)} of {len(population)} Sentry objects found since 2002 have an H in SBDB's NEO",
+        "list. The rest turned out to be comets, are no longer near-Earth objects, were merged",
+        "into another designation, or are gone from SBDB.",
+        "",
+        f"  {'discovered':<12}{'objects':>8}{'median H':>10}{'removed':>9}{'listed':>8}",
+    ]
+    for first_year, last_year in PERIODS:
+        keys = [k for k in h_of if first_year <= population[k][0][0].year <= last_year]
+        medians = []
+        for outcomes in (("removed", "reprocessed", "listed"), ("removed", "reprocessed"), ("listed",)):
+            q = quartiles([h_of[k] for k in keys if population[k][2] in outcomes])
+            medians.append("-" if not q else f"{q[1]:.1f}")
+        lines.append(f"  {first_year}-{last_year}   {len(keys):>8}{medians[0]:>10}{medians[1]:>9}{medians[2]:>8}")
+    lines += [
+        "  (median H of all, of those removed, and of those still listed; higher = smaller)",
+        "",
+        "Removed within 1 year of discovery (Kaplan-Meier, as in T-5.1), with object counts:",
+        f"  {'':<9}" + "".join(f"{f'{a}-{b}':>14}" for a, b in PERIODS),
+    ]
+    for low, high, label in H_BINS:
+        cells = []
+        for first_year, last_year in PERIODS:
+            group = {k: population[k] for k in h_of
+                     if in_bin(h_of[k], low, high) and first_year <= population[k][0][0].year <= last_year}
+            if len(group) < MIN_CELL:
+                cells.append(f"- ({len(group)})")
+                continue
+            slow, fast = curves(group)
+            cells.append(f"{removed_within(slow, fast, 365)} ({len(group)})")
+        lines.append(f"  {label:<9}" + "".join(f"{c:>14}" for c in cells))
+    lines += [
+        "",
+        "If a row falls from left to right too, smaller objects alone don't explain the drop.",
+        "H is today's value from SBDB; it changes little once an object is designated.",
+    ]
+    return [line.rstrip() for line in lines]
+
+
 def report_collapse(conn):
     """T-5.1: how quickly do impact-risk estimates collapse after discovery?"""
     lines = (["T-5.1 How quickly does impact risk collapse after discovery?", ""]
@@ -639,6 +710,7 @@ ANALYSES = {
     "collapse": report_collapse,
     "rise": report_rise_before_fall,
     "residents": report_residents,
+    "sizes": report_sizes,
 }
 
 
