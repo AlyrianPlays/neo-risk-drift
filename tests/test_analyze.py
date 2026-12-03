@@ -18,25 +18,8 @@ sys.path.insert(0, PROJECT)
 
 import analyze  # noqa: E402  (needs the project folder on sys.path first)
 import detect_changes  # noqa: E402
-import fetch_sbdb  # noqa: E402
 import snapshot  # noqa: E402
-
-
-def build_history(path, staying, runs, removed):
-    """A database of Sentry runs [(fetched_at, [(des, fullname, ip)])], each also holding staying, plus removals."""
-    conn = sqlite3.connect(path)
-    conn.executescript(snapshot.SCHEMA)
-    with conn:
-        for fetched_at, extra in runs:
-            rows = staying + extra
-            run_id = conn.execute(
-                "INSERT INTO runs (source, fetched_at, record_count, raw_json) "
-                "VALUES ('sentry_summary', ?, ?, '{}')", (fetched_at, len(rows))).lastrowid
-            conn.executemany("INSERT INTO sentry_snapshot (run_id, des, fullname, ip) VALUES (?, ?, ?, ?)",
-                             [(run_id,) + row for row in rows])
-        conn.executemany("INSERT INTO sentry_removed VALUES (?, ?, 1)", removed)
-    detect_changes.detect_changes(conn, lambda message: None)
-    conn.close()
+from history import add_sbdb, build_history  # noqa: E402
 
 
 class KaplanMeierTest(unittest.TestCase):
@@ -194,17 +177,8 @@ class CollapseTest(unittest.TestCase):
 class SizesTest(unittest.TestCase):
     """T-5.6 on CollapseTest's history plus SBDB sizes for four of its seven objects."""
 
-    SBDB = {
-        "signature": {"version": "1.0"},
-        "fields": list(fetch_sbdb.FIELDS),
-        "count": 4,
-        "data": [
-            ["2005 AA", "(2005 AA)", "20.0", "30", 40, "2005-01-02", "2005-03-01"],
-            ["700001", "700001 Someone (2015 CD)", "25.0", "900", 80, "2015-02-01", "2017-08-01"],
-            ["2026 TB1", "(2026 TB1)", "27.0", "3", 12, "2026-10-12", "2026-10-15"],
-            ["2010 AB", "(2010 AB)", "29.0", "4", 10, "2010-01-02", "2010-01-06"],
-        ],
-    }
+    SBDB = [("2005 AA", "(2005 AA)", "20.0"), ("700001", "700001 Someone (2015 CD)", "25.0"),
+            ("2026 TB1", "(2026 TB1)", "27.0"), ("2010 AB", "(2010 AB)", "29.0")]
 
     @classmethod
     def setUpClass(cls):
@@ -224,12 +198,7 @@ class SizesTest(unittest.TestCase):
                           analyze.report_sizes(conn))
         finally:
             conn.close()
-        conn = sqlite3.connect(self.db)
-        with conn:
-            conn.executescript(fetch_sbdb.SCHEMA)
-            run_id = snapshot.record_run(conn, fetch_sbdb.SOURCE, self.SBDB, "2026-12-03T00:00:00+00:00")
-            fetch_sbdb.store_sbdb(conn, run_id, self.SBDB)
-        conn.close()
+        add_sbdb(self.db, self.SBDB)
         conn = analyze.connect_read_only(self.db)
         try:
             self.assertEqual(analyze.sbdb_h(conn), {"2005 AA": 20.0, "2015 CD": 25.0, "2026 TB1": 27.0, "2010 AB": 29.0})

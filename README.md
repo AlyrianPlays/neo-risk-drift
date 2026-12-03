@@ -147,6 +147,19 @@ the share removed within a year in each cell. That tells apart two explanations 
 quick removal becoming rarer: Sentry listing smaller objects, or objects of a given
 size being resolved more slowly.
 
+Prediction also opens the database read-only, and needs `fetch_sbdb.py` to have run:
+
+```
+python predict.py                  # the labeled data set (and, as it grows, the evaluation)
+```
+
+The target is the chance an object is removed from Sentry within 90 days of
+discovery. Every Sentry object since 2002 is an example: the removed list says which
+were removed in time, and the current list says which lasted. After about 90 days
+removals all but stop, so 90 days captures nearly every quick removal. Objects whose
+90 days overlap 2020-10-15 to 2021-08-31 are left out, because JPL rewrote removal
+dates in that span (see Data notes).
+
 Tests use saved responses and a throwaway database, never the real one:
 
 ```
