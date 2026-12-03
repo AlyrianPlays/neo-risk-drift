@@ -164,6 +164,13 @@ The split is by time: train on objects found before 2022, test on objects found
 since, which are the newest and smallest. Objects found in the last 90 days before
 the cutoff are held back, because their outcome is decided inside the test period.
 
+Predictions are scored with the Brier score: the mean squared gap between the
+predicted probability and what happened (0 is perfect, always saying 50% scores
+0.25). It rewards honest probabilities, not just right-side guesses. The
+reference is the training base rate. The baseline is the training removal rate for
+the object's size band, since the observation arc an object had when it was listed
+isn't known for past objects.
+
 Tests use saved responses and a throwaway database, never the real one:
 
 ```

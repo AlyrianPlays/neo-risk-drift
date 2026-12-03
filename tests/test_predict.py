@@ -90,5 +90,29 @@ class SplitTest(unittest.TestCase):
         self.assertIn("  test          1        0     0%      28.0", lines)
 
 
+class BaselineTest(unittest.TestCase):
+
+    def test_brier(self):
+        rows = [row(None, 1), row(None, 0)]
+        self.assertEqual(predict.brier([1.0, 0.0], rows), 0.0)
+        self.assertEqual(predict.brier([0.5, 0.5], rows), 0.25)
+        self.assertAlmostEqual(predict.brier([0.9, 0.9], rows), (0.01 + 0.81) / 2)
+
+    def test_size_baseline_uses_training_rates_per_bin(self):
+        train = [row(None, 1, 22.0), row(None, 1, 23.0), row(None, 0, 23.5), row(None, 0, 29.0)]
+        rates = predict.fit_size_baseline(train)
+        self.assertEqual(rates, {"H < 24": 2 / 3, "H 28+": 0.0})
+        # a bin the training set never saw falls back to the given rate
+        self.assertEqual(predict.predict_size_baseline(rates, [row(None, 0, 25.0), row(None, 0, 30.0)], 0.5),
+                         [0.5, 0.0])
+
+    def test_report_shows_skill_against_the_base_rate(self):
+        train = [row(None, 1, 22.0), row(None, 0, 29.0)]
+        test = [row(None, 1, 22.5), row(None, 0, 28.5)]
+        lines = predict.report_baselines(train, test)
+        self.assertIn("  training base rate (50%)              0.250       -", lines)
+        self.assertIn("  removal rate by size (baseline)       0.000    1.00", lines)
+
+
 if __name__ == "__main__":
     unittest.main()

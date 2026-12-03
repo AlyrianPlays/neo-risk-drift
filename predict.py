@@ -87,6 +87,60 @@ def time_split(rows, test_from=TEST_FROM, horizon=HORIZON_DAYS):
     return train, test, held
 
 
+def size_bin(h):
+    """The analyze.H_BINS label an H falls in."""
+    return next(label for low, high, label in analyze.H_BINS if analyze.in_bin(h, low, high))
+
+
+def fit_size_baseline(train):
+    """T-6.3 baseline: {size bin: share removed in time} in the training set.
+
+    The plan suggested removal rate by observation arc, but the arc an object
+    had when it was listed isn't known for past objects (SBDB's arc is today's,
+    after the observations that removed it). Size is the simple baseline the
+    data allows, and T-5.6 shows it carries most of the signal.
+    """
+    groups = {}
+    for row in train:
+        groups.setdefault(size_bin(row["h"]), []).append(row["label"])
+    return {label: sum(labels) / len(labels) for label, labels in groups.items()}
+
+
+def predict_size_baseline(rates, rows, fallback):
+    """The training rate of each row's size bin, or fallback for a bin training never saw."""
+    return [rates.get(size_bin(row["h"]), fallback) for row in rows]
+
+
+def brier(probabilities, rows):
+    """Mean squared gap between predicted probability and outcome (0 or 1).
+
+    0 is perfect, and always saying 50% scores 0.25. Unlike accuracy, it
+    rewards honest probabilities: saying 90% for something that happens half
+    the time is punished even when the 90% side "wins".
+    """
+    return sum((p - row["label"]) ** 2 for p, row in zip(probabilities, rows)) / len(rows)
+
+
+def report_baselines(train, test):
+    """T-6.3: the training base rate and the size baseline, scored on the test set."""
+    base = rate(train)
+    rates = fit_size_baseline(train)
+    reference = brier([base] * len(test), test)
+    lines = [
+        "Scored on the test set. Brier = mean squared gap between predicted probability and",
+        "outcome (0 is perfect, always saying 50% scores 0.25). Skill = 1 - Brier / Brier of",
+        "the training base rate (0 = no better than that, 1 = perfect).",
+        "",
+        f"  {'prediction':<36}{'Brier':>7}{'skill':>8}",
+        f"  {f'training base rate ({base:.0%})':<36}{reference:>7.3f}{'-':>8}",
+    ]
+    score = brier(predict_size_baseline(rates, test, base), test)
+    lines.append(f"  {'removal rate by size (baseline)':<36}{score:>7.3f}{1 - score / reference:>8.2f}")
+    lines.append("  Training rates by size: " + ", ".join(
+        f"{label} {rates[label]:.0%}" for _, _, label in analyze.H_BINS if label in rates) + ".")
+    return lines
+
+
 def report_split(train, test, held):
     """T-6.2: the two sets side by side."""
     lines = [
@@ -137,7 +191,10 @@ def main():
     if not rows:
         raise SystemExit("No labeled objects yet.")
     train, test, held = time_split(rows)
-    print("\n".join(report_data_set(rows, skipped) + [""] + report_split(train, test, held)))
+    lines = report_data_set(rows, skipped) + [""] + report_split(train, test, held)
+    if train and test:
+        lines += [""] + report_baselines(train, test)
+    print("\n".join(lines))
 
 
 if __name__ == "__main__":
