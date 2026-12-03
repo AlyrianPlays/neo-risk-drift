@@ -32,6 +32,11 @@ HORIZON_DAYS = 90
 # HORIZON_DAYS overlap that span has no trustworthy label, so it is left out.
 REWRITTEN = (date(2020, 10, 15), date(2021, 9, 1))
 
+# T-6.2. Train on objects found before 2022 and test on those found since. The
+# test objects are the newest and smallest (T-5.6), the population a model would
+# actually face, so the split checks that it carries over in time.
+TEST_FROM = date(2022, 1, 1)
+
 
 def labeled_objects(conn, horizon=HORIZON_DAYS):
     """Examples for the model, and why the others were left out.
@@ -61,6 +66,41 @@ def labeled_objects(conn, horizon=HORIZON_DAYS):
 
 def rate(rows):
     return sum(r["label"] for r in rows) / len(rows) if rows else None
+
+
+def time_split(rows, test_from=TEST_FROM, horizon=HORIZON_DAYS):
+    """(train, test, held back) by discovery date.
+
+    An object found within horizon days before test_from has its outcome
+    decided inside the test period, so it goes in neither set. Training on it
+    would let the model learn from test-period outcomes (an embargo, in
+    forecasting terms).
+    """
+    train, test, held = [], [], []
+    for row in rows:
+        if row["discovered"] >= test_from:
+            test.append(row)
+        elif row["discovered"] + timedelta(days=horizon) < test_from:
+            train.append(row)
+        else:
+            held.append(row)
+    return train, test, held
+
+
+def report_split(train, test, held):
+    """T-6.2: the two sets side by side."""
+    lines = [
+        f"Time-based split: train on objects found before {TEST_FROM}, test on those found since.",
+        "",
+        f"  {'set':<7}{'objects':>8}{'removed':>9}{'share':>7}{'median H':>10}",
+    ]
+    for name, rows in (("train", train), ("test", test)):
+        h = analyze.quartiles([r["h"] for r in rows])
+        lines.append(f"  {name:<7}{len(rows):>8}{sum(r['label'] for r in rows):>9}"
+                     f"{'-' if not rows else f'{rate(rows):.0%}':>7}{'-' if not h else f'{h[1]:.1f}':>10}")
+    lines += [f"  {len(held)} objects found in the {HORIZON_DAYS} days before {TEST_FROM} are held back:",
+              "  their outcome falls in the test period."]
+    return lines
 
 
 def report_data_set(rows, skipped):
@@ -96,7 +136,8 @@ def main():
         conn.close()
     if not rows:
         raise SystemExit("No labeled objects yet.")
-    print("\n".join(report_data_set(rows, skipped)))
+    train, test, held = time_split(rows)
+    print("\n".join(report_data_set(rows, skipped) + [""] + report_split(train, test, held)))
 
 
 if __name__ == "__main__":

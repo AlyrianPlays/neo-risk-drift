@@ -69,5 +69,26 @@ class LabelTest(unittest.TestCase):
         self.assertIn("5 labeled objects, 3 removed in time (60%).", result.stdout)
 
 
+def row(discovered, label=0, h=25.0):
+    return {"designation": str(discovered), "discovered": discovered, "h": h, "label": label}
+
+
+class SplitTest(unittest.TestCase):
+
+    def test_outcomes_decided_in_the_test_period_are_held_back(self):
+        rows = [row(date(2021, 1, 1)), row(date(2021, 10, 2)), row(date(2021, 10, 3)),
+                row(date(2021, 12, 31)), row(date(2022, 1, 1)), row(date(2025, 6, 1))]
+        train, test, held = predict.time_split(rows, test_from=date(2022, 1, 1), horizon=90)
+        self.assertEqual([r["discovered"] for r in train], [date(2021, 1, 1), date(2021, 10, 2)])
+        self.assertEqual([r["discovered"] for r in held], [date(2021, 10, 3), date(2021, 12, 31)])
+        self.assertEqual([r["discovered"] for r in test], [date(2022, 1, 1), date(2025, 6, 1)])
+
+    def test_report(self):
+        lines = predict.report_split([row(date(2010, 1, 1), 1, 20.0), row(date(2011, 1, 1), 0, 22.0)],
+                                     [row(date(2023, 1, 1), 0, 28.0)], [])
+        self.assertIn("  train         2        1    50%      21.0", lines)
+        self.assertIn("  test          1        0     0%      28.0", lines)
+
+
 if __name__ == "__main__":
     unittest.main()

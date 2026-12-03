@@ -160,6 +160,10 @@ removals all but stop, so 90 days captures nearly every quick removal. Objects w
 90 days overlap 2020-10-15 to 2021-08-31 are left out, because JPL rewrote removal
 dates in that span (see Data notes).
 
+The split is by time: train on objects found before 2022, test on objects found
+since, which are the newest and smallest. Objects found in the last 90 days before
+the cutoff are held back, because their outcome is decided inside the test period.
+
 Tests use saved responses and a throwaway database, never the real one:
 
 ```
