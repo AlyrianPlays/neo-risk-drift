@@ -102,6 +102,22 @@ python detect_changes.py --db other.db   # compare any runs not compared yet
 python detect_changes.py --rebuild       # recompute every event (back up the database first)
 ```
 
+Analyses read the database without changing it (it is opened read-only) and print a
+plain-text report:
+
+```
+python analyze.py                  # every analysis
+python analyze.py collapse         # how quickly impact risk collapses after discovery
+python analyze.py --db other.db    # a different database file
+```
+
+`collapse` answers in two parts. The first uses JPL's whole record since 2002: every
+object that was ever in Sentry, with the removed ones as outcomes and the ones still
+listed counted up to today (a Kaplan-Meier survival curve, so objects whose story
+isn't over yet still count). Discovery dates come from the half-month in the
+designation, so each figure is a range. The second follows the objects that entered
+Sentry since our first snapshot and how their impact probability moved.
+
 Tests use saved responses and a throwaway database, never the real one:
 
 ```
@@ -144,7 +160,7 @@ Views (derived on the fly, no stored data):
 |---|---|
 | `sentry_drop_check` | Every Sentry `dropped` event with the removal that explains it (`removed_at` between the last run that had the object and the first that didn't). A NULL `removed_at` means the object vanished without JPL listing a removal. |
 | `sentry_removed_status` | Every removal with `back_in_sentry_run`: the first later run in which the object was in Sentry again. JPL sometimes takes a removal back (2026 TB8 was removed on 2026-10-13 and listed again the next day), so the removed list isn't strictly cumulative upstream. Rows are never deleted; this view says which removals still stand. |
-| `sentry_removal_outcomes` | The removed list (back to 2002) as outcome labels for modeling: each removal with the discovery half-month decoded from its provisional designation (`2026 TB8`: T = Oct 1-15), `days_to_removal` (an upper bound, counted from the start of that half-month), `before_sentry` for objects found before Sentry began in 2002, `still_removed`, and `reprocessed_2021` (see Data notes). Across 3,548 removals since 2002, the median is about 19 days from discovery and 69% happen within 30 days. |
+| `sentry_removal_outcomes` | The removed list (back to 2002) as outcome labels for modeling: each removal with the discovery half-month decoded from its provisional designation (`2026 TB8`: T = Oct 1-15), `days_to_removal` (an upper bound, counted from the start of that half-month), `before_sentry` for objects found before Sentry began in 2002, `still_removed`, and `reprocessed_2021` (see Data notes). Across 3,548 removals since 2002, the median is about 19 days from discovery and 69% happen within 30 days. That describes objects that *were* removed: of the ~5,800 objects found since 2002 that were ever in Sentry, ~2,200 (38%) are still listed, which `analyze.py collapse` takes into account. |
 
 ## Data notes
 
@@ -194,7 +210,8 @@ Things the first days of snapshots showed, and how the pipeline handles them:
       drops cross-checked against the removed list
 - [x] Removed-objects history (back to 2002) as outcome labels
 - [x] Per-object Sentry details: observation arc, observation counts, impact-analysis date
-- [ ] Analysis: how risk estimates evolve
+- [ ] Analysis: how risk estimates evolve (`analyze.py`; first question done: how
+      quickly risk collapses after discovery)
 - [ ] Prediction: estimate whether an object will be removed from the risk list
 
 ## License

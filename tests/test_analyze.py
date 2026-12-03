@@ -1,0 +1,189 @@
+"""Checks for analyze.py: the survival curve, designation decoding, then T-5.1 on a hand-built history.
+
+Run from the project folder:
+    .venv\\Scripts\\python.exe -m unittest discover tests -v
+"""
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import date
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PROJECT = os.path.dirname(HERE)
+sys.path.insert(0, PROJECT)
+
+import analyze  # noqa: E402  (needs the project folder on sys.path first)
+import detect_changes  # noqa: E402
+import snapshot  # noqa: E402
+
+
+class KaplanMeierTest(unittest.TestCase):
+
+    def test_hand_computed_curve(self):
+        # 5 at risk: one removed at day 1 (4/5 left), one still listed at day 2
+        # leaves, two of the remaining 3 removed at day 3 (4/5 * 1/3)
+        curve = analyze.kaplan_meier([(1, True), (2, False), (3, True), (3, True), (5, False)])
+        self.assertEqual([t for t, _ in curve], [0, 1, 3, 5])
+        self.assertAlmostEqual(analyze.survival_at(curve, 2), 0.8)
+        self.assertAlmostEqual(analyze.survival_at(curve, 4), 0.8 / 3)
+        self.assertEqual(analyze.median_time(curve), 3)
+
+    def test_nothing_is_known_past_the_longest_time(self):
+        curve = analyze.kaplan_meier([(1, True), (5, False)])
+        self.assertAlmostEqual(analyze.survival_at(curve, 5), 0.5)
+        self.assertIsNone(analyze.survival_at(curve, 6))
+
+    def test_no_removals_means_no_median(self):
+        curve = analyze.kaplan_meier([(10, False), (20, False)])
+        self.assertEqual(analyze.survival_at(curve, 15), 1.0)
+        self.assertIsNone(analyze.median_time(curve))
+
+    def test_matches_a_plain_count_when_nothing_is_censored_early(self):
+        durations = [(d, True) for d in (2, 4, 4, 9, 30)] + [(400, False)] * 5
+        self.assertAlmostEqual(analyze.share_removed(analyze.kaplan_meier(durations), 10), 40)
+
+    def test_ranges_read_from_fastest_to_slowest(self):
+        def median_range(fast, slow):
+            return analyze.median_range(analyze.kaplan_meier([(slow, True)]),
+                                        analyze.kaplan_meier([(fast, True)]))
+        self.assertEqual(median_range(4, 19), "4-19 d")
+        self.assertEqual(median_range(19, 19.2), "19 d")
+        self.assertEqual(median_range(400, 1000), "400 d - 2.7 yr")
+        self.assertEqual(median_range(1000, 1100), "2.7-3.0 yr")
+        slow = analyze.kaplan_meier([(19, True), (40, False)])
+        fast = analyze.kaplan_meier([(4, True), (40, False)])
+        self.assertEqual(analyze.removed_within(slow, fast, 10), "0-50%")
+        self.assertEqual(analyze.removed_within(slow, fast, 30), "50%")
+        self.assertEqual(analyze.removed_within(slow, fast, 41), "-")
+
+
+class DesignationTest(unittest.TestCase):
+
+    def test_half_month_bounds(self):
+        self.assertEqual(analyze.half_month("2026 TB8"), (date(2026, 10, 1), date(2026, 10, 15)))
+        self.assertEqual(analyze.half_month("2021 BA12"), (date(2021, 1, 16), date(2021, 1, 31)))
+        self.assertEqual(analyze.half_month("2026 YA"), (date(2026, 12, 16), date(2026, 12, 31)))
+        self.assertEqual(analyze.half_month("2028 DA"), (date(2028, 2, 16), date(2028, 2, 29)))
+        self.assertEqual(analyze.half_month("2027 DA"), (date(2027, 2, 16), date(2027, 2, 28)))
+        self.assertIsNone(analyze.half_month("99942"))
+        self.assertIsNone(analyze.half_month("P/2003 KV2"))
+
+    def test_numbered_objects_keep_their_designation_in_fullname(self):
+        self.assertEqual(analyze.designation_of("2026 TB8", "(2026 TB8)"), "2026 TB8")
+        self.assertEqual(analyze.designation_of("101955", "101955 Bennu (1999 RQ36)"), "1999 RQ36")
+        self.assertIsNone(analyze.designation_of("99942", None))
+
+    def test_agrees_with_the_outcomes_view_for_every_half_month(self):
+        # The view decodes designations in SQL; the two must never drift apart
+        removed = [(f"2024 {letter}A", "2025-01-01 00:00:00") for letter in analyze.HALF_MONTHS]
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.executescript(snapshot.SCHEMA)
+            detect_changes.detect_changes(conn, lambda message: None)
+            conn.executemany("INSERT INTO sentry_removed VALUES (?, ?, 1)", removed)
+            for des, discovered in conn.execute("SELECT des, discovered FROM sentry_removal_outcomes"):
+                self.assertEqual(discovered, analyze.half_month(des)[0].isoformat(), des)
+        finally:
+            conn.close()
+
+
+class CollapseTest(unittest.TestCase):
+    """T-5.1 on a hand-built history.
+
+    2026 TB1 enters on 10-14, its ip falls 100x, and it is removed on 10-17.
+    2026 TC enters on 10-18 and its ip rises. 700001 is numbered and found
+    through its fullname. 2026 TA had a removal that JPL took back.
+    """
+
+    STAYING = [("2010 AB", "(2010 AB)", 1e-06), ("2026 TA", "(2026 TA)", 1e-05),
+               ("700001", "700001 Someone (2015 CD)", 1e-07)]
+    RUNS = [
+        ("2026-10-13T00:00:00+00:00", []),
+        ("2026-10-14T00:00:00+00:00", [("2026 TB1", "(2026 TB1)", 1e-06)]),
+        ("2026-10-16T00:00:00+00:00", [("2026 TB1", "(2026 TB1)", 1e-08)]),
+        ("2026-10-18T00:00:00+00:00", [("2026 TC", "(2026 TC)", 2e-07)]),
+        ("2026-10-20T00:00:00+00:00", [("2026 TC", "(2026 TC)", 5e-07)]),
+    ]
+    REMOVED = [
+        ("2026 TB1", "2026-10-17 12:00:00"),
+        ("2005 AA", "2005-01-20 00:00:00"),    # found Jan 1-15, so 4 to 19 days
+        ("2010 AC", "2021-07-29 23:17:27"),    # the 2021 reprocessing
+        ("1999 AN10", "2003-01-01 00:00:00"),  # found before Sentry: left out
+        ("99942", "2021-02-21 08:22:28"),      # no provisional designation: left out
+        ("2026 TA", "2026-10-12 00:00:00"),    # taken back: 2026 TA is listed
+    ]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        cls.db = os.path.join(cls.tmp, "history.db")
+        conn = sqlite3.connect(cls.db)
+        conn.executescript(snapshot.SCHEMA)
+        with conn:
+            for fetched_at, extra in cls.RUNS:
+                rows = cls.STAYING + extra
+                run_id = conn.execute(
+                    "INSERT INTO runs (source, fetched_at, record_count, raw_json) "
+                    "VALUES ('sentry_summary', ?, ?, '{}')", (fetched_at, len(rows))).lastrowid
+                conn.executemany("INSERT INTO sentry_snapshot (run_id, des, fullname, ip) VALUES (?, ?, ?, ?)",
+                                 [(run_id,) + row for row in rows])
+            conn.executemany("INSERT INTO sentry_removed VALUES (?, ?, 1)", cls.REMOVED)
+        detect_changes.detect_changes(conn, lambda message: None)
+        conn.close()
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def setUp(self):
+        self.conn = analyze.connect_read_only(self.db)
+
+    def tearDown(self):
+        self.conn.close()
+
+    def test_population_outcomes(self):
+        population = analyze.discovery_population(self.conn)
+        self.assertEqual({k: v[2] for k, v in population.items()}, {
+            "2005 AA": "removed", "2026 TB1": "removed", "2010 AC": "reprocessed",
+            "2010 AB": "listed", "2026 TA": "listed", "2015 CD": "listed", "2026 TC": "listed",
+        })
+
+    def test_half_month_gives_the_slowest_and_fastest_time(self):
+        population = {"2005 AA": analyze.discovery_population(self.conn)["2005 AA"]}
+        self.assertEqual(analyze.discovery_durations(population, False), [(19.0, True)])
+        self.assertEqual(analyze.discovery_durations(population, True), [(4.0, True)])
+
+    def test_reprocessing_counts_as_still_listed_unless_asked(self):
+        population = {"2010 AC": analyze.discovery_population(self.conn)["2010 AC"]}
+        self.assertFalse(analyze.discovery_durations(population, False)[0][1])
+        self.assertTrue(analyze.discovery_durations(population, False, count_reprocessed=True)[0][1])
+
+    def test_entries_while_watching(self):
+        entries = analyze.entries_while_watching(self.conn)
+        self.assertEqual([(e[0], e[2], e[3], e[4], e[5]) for e in entries], [
+            ("2026 TB1", 1.0, "fell 10x or more", "removed", 3.5),
+            ("2026 TC", 2.0, "rose", "listed", 2.0),
+        ])
+
+    def test_database_is_opened_read_only(self):
+        with self.assertRaises(sqlite3.OperationalError):
+            self.conn.execute("DELETE FROM sentry_removed")
+
+    def test_command_line(self):
+        result = subprocess.run([sys.executable, os.path.join(PROJECT, "analyze.py"), "--db", self.db, "collapse"],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("7 objects: 2 removed, 4 still listed, 1 dropped", result.stdout)
+        self.assertIn("2002-2006          1        1   4-19 d", result.stdout)
+        self.assertIn("2 entered: 1 removed, 1 still listed.", result.stdout)
+        bad = subprocess.run([sys.executable, os.path.join(PROJECT, "analyze.py"), "--db", self.db, "nope"],
+                             capture_output=True, text=True)
+        self.assertEqual(bad.returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
