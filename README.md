@@ -109,6 +109,7 @@ plain-text report:
 python analyze.py                  # every analysis
 python analyze.py collapse         # how quickly impact risk collapses after discovery
 python analyze.py rise             # how often impact risk rises before it falls
+python analyze.py residents        # what sets quick removals apart from long-term residents
 python analyze.py --db other.db    # a different database file
 ```
 
@@ -123,6 +124,15 @@ Sentry since our first snapshot and how their impact probability moved.
 history of it) and asks, for each collapse (a fall to a tenth of its highest value so
 far, or removal), whether the probability had risen first, as 2024 YR4's did in early
 2025. It relies only on our own history, so it gets more meaningful as that grows.
+
+`residents` compares objects removed within 30 days of discovery with objects still
+listed a year or more after discovery: size, impact probability, number of potential
+impacts, radar, observation arc and count, and time since the last observation. Each
+feature gets an AUC, the chance that a quick removal has a higher value than a
+resident (0.5 means no difference), and the features that don't simply grow with age
+are ranked by it. Quick removals can only be those removed during our snapshots,
+because JPL serves no details for removed objects. A second table shows the
+residents by discovery period.
 
 Tests use saved responses and a throwaway database, never the real one:
 
@@ -217,7 +227,8 @@ Things the first days of snapshots showed, and how the pipeline handles them:
 - [x] Removed-objects history (back to 2002) as outcome labels
 - [x] Per-object Sentry details: observation arc, observation counts, impact-analysis date
 - [ ] Analysis: how risk estimates evolve (`analyze.py`; done so far: how quickly risk
-      collapses after discovery, how often it rises before it falls)
+      collapses after discovery, how often it rises before it falls, what sets quick
+      removals apart from long-term residents)
 - [ ] Prediction: estimate whether an object will be removed from the risk list
 
 ## License

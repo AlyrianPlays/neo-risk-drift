@@ -7,6 +7,7 @@ analysis can never change the history it reads.
 
   - collapse   how quickly impact-risk estimates collapse after discovery (T-5.1)
   - rise       how often risk rises before it falls (T-5.2)
+  - residents  what distinguishes quick removals from long-term residents (T-5.3)
 
 Usage:
   python analyze.py                  # every analysis, on neo_risk.db
@@ -19,6 +20,7 @@ have been through snapshot.py or detect_changes.py at least once.
 import argparse
 import re
 import sqlite3
+import textwrap
 from datetime import date, datetime, timedelta
 from itertools import groupby
 from pathlib import Path
@@ -49,6 +51,37 @@ IP_CHANGES = ("fell 10x or more", "fell", "unchanged", "rose", "rose 10x or more
 COLLAPSE_FACTOR = 10
 RISE_FACTORS = ((1, "by any amount"), (2, "2x or more"), (10, "10x or more"))
 RISE_FACTOR = 2
+
+# T-5.3. Quick = removed within 30 days of discovery, counted from the first day
+# of the half-month so the object certainly was that quick. Resident = still
+# listed a year after discovery, counted from the last day. T-5.1 shows removals
+# all but stop after about 90 days, so a year-old object is settled in.
+QUICK_DAYS = 30
+RESIDENT_DAYS = 365
+
+# (group, description) in report order
+GROUPS = (
+    ("quick", "removed within 30 days of discovery, during our snapshots"),
+    ("later", "removed during our snapshots, later than that"),
+    ("young", "still listed, discovered under a year ago"),
+    ("resident", "still listed, discovered a year or more ago"),
+)
+
+# (label, feature, format, grows with age). Values come from an object's last
+# snapshot (just before removal, or now) and its latest sentry_details row.
+# Quick removals are measured days after discovery and residents years after,
+# so features that grow with age mostly measure that difference and are left
+# out of the ranking.
+FEATURES = (
+    ("H, magnitude (higher = smaller)", "h", "{:.1f}", False),
+    ("impact probability", "ip", "{:.0e}", False),
+    ("potential impacts", "n_imp", "{:.0f}", False),
+    ("radar observations (share)", "radar", "{:.0%}", False),
+    ("observation arc, days *", "arc_days", "{:.1f}", True),
+    ("observations used *", "n_obs", "{:.0f}", True),
+    ("days since last observation *", "obs_age", "{:.0f}", True),
+)
+SHORT_ARC_DAYS = 7  # "seen for under a week" in the residents-by-period table
 
 
 def half_month(designation):
@@ -443,6 +476,157 @@ def report_rise_before_fall(conn):
     return [line.rstrip() for line in lines]
 
 
+def parse_obs_date(text):
+    """last_obs as a date: "2026-10-14", or with a fractional day ("2020-10-3.80160")."""
+    year, month, day = text.split("-")
+    return date(int(year), int(month), int(float(day)))
+
+
+def object_features(conn):
+    """{des: {feature: value}} from each object's last snapshot and latest details, plus "ended" (UTC)."""
+    objects = {}
+    for des, fullname, h, ip, n_imp, last_obs, fetched_at in conn.execute(
+            "SELECT s.des, s.fullname, s.h, s.ip, s.n_imp, s.last_obs, r.fetched_at "
+            "FROM sentry_snapshot s JOIN runs r ON r.run_id = s.run_id "
+            "WHERE s.run_id = (SELECT MAX(run_id) FROM sentry_snapshot WHERE des = s.des)"):
+        seen = parse_utc(fetched_at)
+        objects[des] = {"fullname": fullname, "h": h, "ip": ip, "n_imp": n_imp, "ended": seen,
+                        "obs_age": days_between(datetime.combine(parse_obs_date(last_obs), datetime.min.time()), seen)
+                        if last_obs else None}
+    # Latest details JPL actually answered (error rows mean it had none)
+    for des, arc_days, n_obs, radar in conn.execute(
+            "SELECT des, arc_days, n_obs, n_del + n_dop FROM sentry_details d "
+            "WHERE error IS NULL AND run_id = (SELECT MAX(run_id) FROM sentry_details "
+            "WHERE des = d.des AND error IS NULL)"):
+        if des in objects:
+            objects[des].update(arc_days=arc_days, n_obs=n_obs,
+                                radar=None if radar is None else float(radar > 0))
+    return objects
+
+
+def resident_groups(conn):
+    """{group: [feature dicts]} for the GROUPS, from ip_paths and object_features."""
+    paths, features = ip_paths(conn), object_features(conn)
+    groups = {name: [] for name, _ in GROUPS}
+    if not paths:
+        return groups
+    latest_at = parse_utc(latest_sentry_run(conn)[1])
+    for des, path in paths.items():
+        window = half_month(designation_of(des, features[des]["fullname"])) if des in features else None
+        if not window:
+            continue
+        if path[-1][1] == 0:  # removed
+            first_day = datetime.combine(window[0], datetime.min.time())
+            name = "quick" if days_between(first_day, path[-1][0]) <= QUICK_DAYS else "later"
+        elif features[des]["ended"] != latest_at:
+            continue  # gone without a standing removal: no outcome to file it under
+        else:
+            last_day = datetime.combine(window[1] + timedelta(days=1), datetime.min.time())
+            name = "resident" if days_between(last_day, latest_at) >= RESIDENT_DAYS else "young"
+        groups[name].append(dict(features[des], discovered=window[0]))
+    return groups
+
+
+def quartiles(values):
+    """(25th percentile, median, 75th percentile), or None without values."""
+    values = sorted(values)
+    if not values:
+        return None
+    def at(share):
+        i = share * (len(values) - 1)
+        low = int(i)
+        return values[low] + (values[min(low + 1, len(values) - 1)] - values[low]) * (i - low)
+    return at(0.25), at(0.5), at(0.75)
+
+
+def auc(group, others):
+    """Chance a random value from group is higher than one from others, ties counting half.
+
+    0.5 means the feature doesn't tell the groups apart; near 0 or 1, it alone
+    nearly sorts them. Unlike a difference of means, it ignores units and isn't
+    pulled around by a few extreme values.
+    """
+    if not group or not others:
+        return None
+    wins = sum((a > b) + 0.5 * (a == b) for a in group for b in others)
+    return wins / (len(group) * len(others))
+
+
+def report_residents(conn):
+    """T-5.3: what distinguishes objects removed quickly from long-term residents?"""
+    groups = resident_groups(conn)
+    lines = [
+        "T-5.3 What distinguishes quick removals from long-term residents?",
+        "",
+        "Features come from our snapshots and sentry_details, and JPL serves no details",
+        "for removed objects, so quick removals are only those removed during our snapshots.",
+        "Values are from each object's last snapshot: just before removal, or now.",
+        "",
+        f"  {'group':<10}{'objects':>8}{'details':>9}",
+    ]
+    for name, description in GROUPS:
+        with_details = sum(1 for f in groups[name] if f.get("arc_days") is not None)
+        lines.append(f"  {name:<10}{len(groups[name]):>8}{with_details:>9}   {description}")
+    lines += [
+        "",
+        f"  {'median':<33}" + "".join(f"{name:>10}" for name, _ in GROUPS) + f"{'AUC':>7}",
+    ]
+    ranked = []
+    for label, feature, fmt, grows_with_age in FEATURES:
+        values = {name: [f[feature] for f in groups[name] if f.get(feature) is not None]
+                  for name, _ in GROUPS}
+        cells = []
+        for name, _ in GROUPS:
+            q = quartiles(values[name])
+            mean = sum(values[name]) / len(values[name]) if values[name] else None
+            # A share is a mean of 0/1 values; a median of them says little
+            shown = mean if feature == "radar" else (q[1] if q else None)
+            cells.append("-" if shown is None else fmt.format(shown))
+        score = auc(values["quick"], values["resident"])
+        if score is not None and not grows_with_age:
+            ranked.append((abs(score - 0.5), label, score))
+        lines.append(f"  {label:<33}" + "".join(f"{c:>10}" for c in cells)
+                     + f"{'-' if score is None else f'{score:.2f}':>7}")
+    lines += [
+        "",
+        "  AUC: the chance a quick removal has a higher value than a resident (ties half).",
+        "  0.5 = no difference; near 0 or 1 = that feature alone nearly sorts the two.",
+        "  * grows with age: quick removals are measured days after discovery and",
+        "    residents years after, so their AUC mostly measures that. Not ranked.",
+    ] + textwrap.wrap("Strongest of the rest: " + ", ".join(
+        # sorted() is stable, so ties keep the FEATURES order
+        f"{label} {score:.2f}" for _, label, score in sorted(ranked, key=lambda r: -r[0])) + ".",
+        width=84, initial_indent="  ", subsequent_indent="  ") + [
+        "",
+    ] + residents_by_period(groups["resident"]) + [
+        "",
+        "Caveat: the quick group is small (removals during our snapshots only), so its",
+        "medians and AUCs will move as history grows.",
+    ]
+    return [line.rstrip() for line in lines]
+
+
+def residents_by_period(residents):
+    """Lines: residents per discovery period with median H, median arc and the short-arc share."""
+    lines = ["Long-term residents by discovery period:",
+             f"  {'discovered':<12}{'objects':>8}{'median H':>10}{'median arc':>12}"
+             f"{'arc < ' + str(SHORT_ARC_DAYS) + ' d':>11}"]
+    periods = ((None, SENTRY_START_YEAR - 1),) + PERIODS
+    for first_year, last_year in periods:
+        group = [f for f in residents
+                 if (first_year is None or f["discovered"].year >= first_year)
+                 and f["discovered"].year <= last_year]
+        if not group:
+            continue
+        h, arc = quartiles([f["h"] for f in group if f["h"] is not None]), \
+            quartiles([f["arc_days"] for f in group if f.get("arc_days") is not None])
+        short = sum(1 for f in group if f.get("arc_days") is not None and f["arc_days"] < SHORT_ARC_DAYS)
+        label = f"before {SENTRY_START_YEAR}" if first_year is None else f"{first_year}-{last_year}"
+        lines.append(f"  {label:<12}{len(group):>8}{'-' if not h else f'{h[1]:.1f}':>10}"
+                     f"{'-' if not arc else f'{arc[1]:.1f} d':>12}{round(100 * short / len(group)):>10}%")
+    return lines
+
+
 def report_collapse(conn):
     """T-5.1: how quickly do impact-risk estimates collapse after discovery?"""
     lines = (["T-5.1 How quickly does impact risk collapse after discovery?", ""]
@@ -454,6 +638,7 @@ def report_collapse(conn):
 ANALYSES = {
     "collapse": report_collapse,
     "rise": report_rise_before_fall,
+    "residents": report_residents,
 }
 
 

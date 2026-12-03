@@ -262,5 +262,92 @@ class RiseBeforeFallTest(unittest.TestCase):
         self.assertIn("  2026 TA        1.0e-07   3.0e-07   3.0x  removed                1d      2d", lines)
 
 
+class FeatureHelpersTest(unittest.TestCase):
+
+    def test_last_obs_dates(self):
+        self.assertEqual(analyze.parse_obs_date("2026-10-14"), date(2026, 10, 14))
+        self.assertEqual(analyze.parse_obs_date("2020-10-3.80160"), date(2020, 10, 3))
+
+    def test_quartiles(self):
+        self.assertEqual(analyze.quartiles([5, 1, 3, 2, 4]), (2, 3, 4))
+        self.assertEqual(analyze.quartiles([7]), (7, 7, 7))
+        self.assertIsNone(analyze.quartiles([]))
+
+    def test_auc(self):
+        self.assertEqual(analyze.auc([3, 4], [1, 2]), 1.0)
+        self.assertEqual(analyze.auc([1, 2], [3, 4]), 0.0)
+        self.assertEqual(analyze.auc([1, 3], [2]), 0.5)
+        self.assertEqual(analyze.auc([1], [1]), 0.5)
+        self.assertIsNone(analyze.auc([], [1]))
+
+
+class ResidentsTest(unittest.TestCase):
+    """T-5.3 on a hand-built history, one object per group.
+
+    2026 TA is removed a day after our first run (quick). 2019 XY is removed
+    years after discovery (later). 2026 TD stays (young). 2010 AB stays (resident).
+    """
+
+    STAYING = [("2010 AB", "(2010 AB)", 1e-06)]
+    RUNS = [
+        ("2026-10-13T00:00:00+00:00", [("2026 TA", "(2026 TA)", 1e-08), ("2019 XY", "(2019 XY)", 1e-05),
+                                       ("2026 TD", "(2026 TD)", 1e-06)]),
+        ("2026-10-14T12:00:00+00:00", [("2019 XY", "(2019 XY)", 1e-05), ("2026 TD", "(2026 TD)", 1e-06)]),
+        ("2026-10-16T00:00:00+00:00", [("2026 TD", "(2026 TD)", 1e-06)]),
+    ]
+    REMOVED = [("2026 TA", "2026-10-14 06:00:00"), ("2019 XY", "2026-10-15 00:00:00")]
+    # des -> (h, n_imp, last_obs, arc_days, n_obs, radar observations)
+    FEATURES = {
+        "2026 TA": (25.0, 1, "2026-10-12", 1.5, 12, 0),
+        "2019 XY": (26.0, 3, "2026-08-1.5", 2500.0, 60, 0),
+        "2026 TD": (27.0, 7, "2026-10-10", 4.0, 30, 0),
+        "2010 AB": (28.0, 5, "2012-01-05", 6.0, 25, 2),
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        cls.db = os.path.join(cls.tmp, "history.db")
+        build_history(cls.db, cls.STAYING, cls.RUNS, cls.REMOVED)
+        conn = sqlite3.connect(cls.db)
+        with conn:
+            for des, (h, n_imp, last_obs, arc_days, n_obs, radar) in cls.FEATURES.items():
+                conn.execute("UPDATE sentry_snapshot SET h = ?, n_imp = ?, last_obs = ? WHERE des = ?",
+                             (h, n_imp, last_obs, des))
+                conn.execute("INSERT INTO sentry_details (run_id, des, arc_days, n_obs, n_del, n_dop) "
+                             "VALUES (1, ?, ?, ?, ?, 0)", (des, arc_days, n_obs, radar))
+        conn.close()
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def setUp(self):
+        self.conn = analyze.connect_read_only(self.db)
+
+    def tearDown(self):
+        self.conn.close()
+
+    def test_each_object_lands_in_its_group(self):
+        groups = analyze.resident_groups(self.conn)
+        self.assertEqual({name: [f["fullname"] for f in members] for name, members in groups.items()}, {
+            "quick": ["(2026 TA)"], "later": ["(2019 XY)"], "young": ["(2026 TD)"], "resident": ["(2010 AB)"],
+        })
+
+    def test_features_come_from_the_last_snapshot_before_removal(self):
+        quick = analyze.resident_groups(self.conn)["quick"][0]
+        # last snapshot 2026-10-13 00:00, last observation 2026-10-12
+        self.assertEqual(quick["obs_age"], 1.0)
+        self.assertEqual((quick["h"], quick["arc_days"], quick["radar"]), (25.0, 1.5, 0.0))
+        resident = analyze.resident_groups(self.conn)["resident"][0]
+        self.assertEqual((resident["radar"], resident["discovered"]), (1.0, date(2010, 1, 1)))
+
+    def test_report(self):
+        lines = analyze.report_residents(self.conn)
+        self.assertIn("  H, magnitude (higher = smaller)        25.0      26.0      27.0      28.0   0.00", lines)
+        self.assertIn("  2007-2011          1      28.0       6.0 d       100%", lines)
+        self.assertTrue(any(line.startswith("  Strongest of the rest: H, magnitude") for line in lines), lines)
+
+
 if __name__ == "__main__":
     unittest.main()
